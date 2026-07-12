@@ -614,6 +614,25 @@ CUTLASS_DEVICE void update_top2_candidate(const score_t& score,
     }
 }
 
+template <typename score_t>
+CUTLASS_DEVICE void warp_reduce_top2(score_t& best_0,
+                                     int32_t& index_0,
+                                     score_t& best_1,
+                                     int32_t& index_1) {
+    const auto lane_idx = ptx::get_lane_idx();
+    #pragma unroll
+    for (uint32_t offset = 16; offset > 0; offset /= 2) {
+        const auto other_best_0 = __shfl_down_sync(0xffffffff, best_0, offset);
+        const auto other_index_0 = __shfl_down_sync(0xffffffff, index_0, offset);
+        const auto other_best_1 = __shfl_down_sync(0xffffffff, best_1, offset);
+        const auto other_index_1 = __shfl_down_sync(0xffffffff, index_1, offset);
+        if (lane_idx + offset < 32) {
+            update_top2_candidate(other_best_0, other_index_0, best_0, index_0, best_1, index_1);
+            update_top2_candidate(other_best_1, other_index_1, best_0, index_0, best_1, index_1);
+        }
+    }
+}
+
 template <uint32_t kNumHeads, uint32_t kHeadDim,
           bool kIsContextLens2D, bool kIsVarlen,
           uint32_t BLOCK_Q, uint32_t PAGE_KV,
@@ -657,8 +676,10 @@ CUTLASS_DEVICE void sm100_paged_mqa_page_survivor_core_impl(
     static constexpr uint32_t SMEM_WEIGHT_SIZE_PER_STAGE = BLOCK_Q * kNumHeads * sizeof(reduce_dtype_t);
     static constexpr uint32_t kNumPagesPerSplit = SPLIT_KV / PAGE_KV;
     static constexpr uint32_t kChunkSlots = kSplitsPerChunk * kNumPagesPerSplit * kSurvivorsPerPage;
+    static constexpr uint32_t kNumMathWarps = kNumMathThreads / 32;
     static constexpr uint32_t kSplitReducerBarrierId = 1;
-    static constexpr uint32_t kSplitTempBytes = SPLIT_KV * (sizeof(float) + sizeof(int32_t));
+    static constexpr uint32_t kWarpPartialCount = kNumMathWarps * kSurvivorsPerPage;
+    static constexpr uint32_t kSplitTempBytes = kWarpPartialCount * (sizeof(float) + sizeof(int32_t));
 
     DG_STATIC_ASSERT(kNumSpecializedThreads == 128 and kNumMathThreads % 128 == 0, "Invalid threads");
     DG_STATIC_ASSERT(PAGE_KV == 64, "Stage-1 page survivor path currently requires PAGE_KV=64");
@@ -670,7 +691,7 @@ CUTLASS_DEVICE void sm100_paged_mqa_page_survivor_core_impl(
     extern __shared__ __align__(SharedStorage::kSwizzleAlignment) uint8_t smem_buffer[];
     auto& smem = *reinterpret_cast<SharedStorage*>(smem_buffer);
     auto* split_scores_smem = reinterpret_cast<float*>(smem_buffer + sizeof(SharedStorage));
-    auto* split_indices_smem = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(split_scores_smem) + SPLIT_KV * sizeof(float));
+    auto* split_indices_smem = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(split_scores_smem) + kWarpPartialCount * sizeof(float));
 
     constexpr uint32_t kNumAccumTmemCols = BLOCK_Q * kNumHeads * kNumTmemStages;
     constexpr uint32_t kNumTmemCols = utils::get_num_aligned_tmem_cols<kNumAccumTmemCols>();
@@ -954,31 +975,46 @@ CUTLASS_DEVICE void sm100_paged_mqa_page_survivor_core_impl(
 
                         const uint32_t row_context_len = scheduler.get_row_context_len(q_block_idx, i);
                         const bool is_valid = kv_offset < row_context_len;
-                        split_scores_smem[math_thread_idx] = is_valid ? static_cast<float>(reduced * scale_kv) : -INFINITY;
-                        split_indices_smem[math_thread_idx] = is_valid ? static_cast<int32_t>(kv_offset) : -1;
+                        float best_0 = is_valid ? static_cast<float>(reduced * scale_kv) : -INFINITY;
+                        float best_1 = -INFINITY;
+                        int32_t index_0 = is_valid ? static_cast<int32_t>(kv_offset) : -1;
+                        int32_t index_1 = -1;
+
+                        warp_reduce_top2(best_0, index_0, best_1, index_1);
+
+                        if (lane_idx == 0) {
+                            const uint32_t warp_slot_base = warp_idx * kSurvivorsPerPage;
+                            split_scores_smem[warp_slot_base] = best_0;
+                            split_scores_smem[warp_slot_base + 1] = best_1;
+                            split_indices_smem[warp_slot_base] = index_0;
+                            split_indices_smem[warp_slot_base + 1] = index_1;
+                        }
 
                         cutlass::arch::NamedBarrier(kNumMathThreads, kSplitReducerBarrierId).sync();
 
-                        if (math_thread_idx < kNumPagesPerSplit) {
-                            float best_0 = -INFINITY;
-                            float best_1 = -INFINITY;
-                            int32_t index_0 = -1;
-                            int32_t index_1 = -1;
-                            const uint32_t page_start = math_thread_idx * PAGE_KV;
+                        if (lane_idx == 0 and (warp_idx % 2 == 0)) {
+                            float page_best_0 = -INFINITY;
+                            float page_best_1 = -INFINITY;
+                            int32_t page_index_0 = -1;
+                            int32_t page_index_1 = -1;
+                            const uint32_t page_in_split = warp_idx / 2;
+                            const uint32_t warp_slot_base = warp_idx * kSurvivorsPerPage;
                             #pragma unroll
-                            for (uint32_t page_elem = 0; page_elem < PAGE_KV; ++ page_elem) {
-                                const uint32_t elem_idx = page_start + page_elem;
-                                update_top2_candidate(split_scores_smem[elem_idx], split_indices_smem[elem_idx],
-                                                      best_0, index_0, best_1, index_1);
+                            for (uint32_t warp_in_page = 0; warp_in_page < 2; ++ warp_in_page) {
+                                const uint32_t slot_base = warp_slot_base + warp_in_page * kSurvivorsPerPage;
+                                update_top2_candidate(split_scores_smem[slot_base], split_indices_smem[slot_base],
+                                                      page_best_0, page_index_0, page_best_1, page_index_1);
+                                update_top2_candidate(split_scores_smem[slot_base + 1], split_indices_smem[slot_base + 1],
+                                                      page_best_0, page_index_0, page_best_1, page_index_1);
                             }
                             const uint64_t row_offset =
                                 static_cast<uint64_t>(scheduler.get_logits_row(q_block_idx, i)) * survivor_row_stride +
                                 static_cast<uint64_t>(chunk_idx) * survivor_chunk_stride +
-                                slot_base + math_thread_idx * kSurvivorsPerPage;
-                            survivor_scores[row_offset] = best_0;
-                            survivor_scores[row_offset + 1] = best_1;
-                            survivor_indices[row_offset] = index_0;
-                            survivor_indices[row_offset + 1] = index_1;
+                                slot_base + page_in_split * kSurvivorsPerPage;
+                            survivor_scores[row_offset] = page_best_0;
+                            survivor_scores[row_offset + 1] = page_best_1;
+                            survivor_indices[row_offset] = page_index_0;
+                            survivor_indices[row_offset + 1] = page_index_1;
                         }
 
                         cutlass::arch::NamedBarrier(kNumMathThreads, kSplitReducerBarrierId).sync();

@@ -641,7 +641,7 @@ static void sm100_paged_mqa_page_survivor(const torch::Tensor& q,
                                                      num_heads, block_q,
                                                      static_cast<int>(weights.stride(0)), 0);
 
-    constexpr int split_temp_bytes = 256 * (static_cast<int>(sizeof(float)) + static_cast<int>(sizeof(int32_t)));
+    constexpr int split_temp_bytes = (8 * 2) * (static_cast<int>(sizeof(float)) + static_cast<int>(sizeof(int32_t)));
     int smem_size = 0;
     const auto dispatch_heads = [&](auto&& fn) {
         switch (num_heads) {

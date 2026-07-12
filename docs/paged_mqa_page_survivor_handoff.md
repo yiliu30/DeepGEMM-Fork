@@ -13,6 +13,7 @@ Current state:
 - it is tested for fixed-grid page mode
 - it has a benchmark harness
 - it is not yet a performance win on long single-request prefill
+- a first post-stage-1 reducer rewrite landed locally and improved the long single-request case substantially, but it is still far from dense QK
 
 ## Supported Behavior Today
 
@@ -137,7 +138,7 @@ If varlen support becomes important later, it should be added after the epilogue
 
 The bad performance is not evidence that funnel-style survivors are a dead end.
 
-The current implementation still pays too much reducer overhead:
+The original stage-1 implementation paid too much reducer overhead:
 
 - scalar token scores are materialized into shared memory for all 256 split positions
 - math threads synchronize with named barriers around the reducer
@@ -145,9 +146,73 @@ The current implementation still pays too much reducer overhead:
 
 That keeps the QK core structure, but it does not preserve dense-kernel-class throughput.
 
+### What Was Tried After Stage 1
+
+#### Try 1: warp-local top-2 plus 2-warp page merge
+
+The first follow-up rewrite kept the same QK/TMEM flow but changed the reducer:
+
+- each math warp reduced its own 32 token scores to local top-2 in registers
+- only warp-local top-2 partials were spilled
+- each 64-token page merged 4 candidates instead of rescanning 64 token scores
+
+This removed the split-wide token-score materialization and kept the stage-1 output contract.
+
+Observed benchmark snapshot with `--iters 3 --warmup 1 --topk 128`:
+
+| Case | Dense kernel | Survivor kernel |
+| --- | ---: | ---: |
+| `synthetic_4x8_8k` | `0.028 ms` | `0.069 ms` |
+| `synthetic_1x8192_8k` | `0.551 ms` | `13.706 ms` |
+
+Interpretation:
+
+- this was a real improvement over the original `~73 ms` long single-request case
+- reducer materialization was one major bottleneck
+- but the kernel is still nowhere near dense-kernel-class throughput
+
+#### Try 2: page-local 64-thread named barriers
+
+The next follow-up kept the warp-local reducer but replaced the `256`-thread reducer barrier with `4` independent `64`-thread page-team barriers.
+
+Observed benchmark snapshot with the same benchmark command:
+
+| Case | Dense kernel | Survivor kernel |
+| --- | ---: | ---: |
+| `synthetic_4x8_8k` | `0.790 ms` | `3.158 ms` |
+| `synthetic_1x8192_8k` | `0.551 ms` | `13.500 ms` |
+
+Interpretation:
+
+- narrowing the barrier scope did not materially improve the long single-request case
+- the small batched synthetic case regressed badly
+- the page-local barrier variant should not be kept as the best-known version
+
+### Updated Diagnosis
+
+The first reducer rewrite proved that split-wide shared-memory score materialization was a large cost, but the remaining gap is not mainly caused by barrier scope.
+
+The deeper remaining problem is:
+
+- TMEM consumers are still organized around 32-row warp slices
+- a 64-token page naturally spans 2 warps in the current consumer mapping
+- survivor maintenance still happens after per-token scalarization instead of as a page-native epilogue
+
+In other words, the kernel is now better than stage 1, but it is still structurally “token-first, then reduce,” not “page-first epilogue.”
+
+### Concrete Constraint Found While Exploring Stage 2
+
+The natural next idea was a one-warp-per-page epilogue, but the current TMEM load shape blocks a clean implementation in the existing consumer layout:
+
+- the current `SM100_TMEM_LOAD_32dp32b*x` path is fundamentally a 32-row warp load
+- in the current MQA layout, one warp owns 32 token rows at TMEM-consume time
+- a 64-token page therefore spans 2 warps, not 1
+
+That means a true one-warp-per-page epilogue is not a small reducer edit. It requires changing how TMEM results are partitioned and consumed, not just how candidates are merged.
+
 ## Recommended Next Step
 
-The next kernel should fuse survivor maintenance into the QK epilogue instead of treating it as a post-pass reducer.
+The next kernel should fuse survivor maintenance deeper into the QK epilogue instead of treating it as a post-pass reducer.
 
 Desired properties:
 
@@ -155,6 +220,7 @@ Desired properties:
 - avoid split-wide shared-memory score materialization
 - avoid barrier-heavy reducer structure
 - emit only survivor slots, not dense logits
+- change the TMEM consumer mapping if needed; barrier tuning alone is not enough
 
 The mental target is:
 
@@ -164,17 +230,17 @@ The mental target is:
 
 ## Concrete Stage-2 Work Plan
 
-1. Define the epilogue-local survivor state layout.
+1. Preserve the best-known reducer variant as the current baseline.
+   - keep the warp-local top-2 plus 2-warp page merge path
+   - do not keep the page-local barrier variant as the active baseline
+
+2. Redesign TMEM consumption around page-native work units.
+   - the next real step is not another barrier tweak
+   - it needs a consumer mapping that does not force each page to span 2 independent warp slices
+
+3. Define the new epilogue-local survivor state layout.
    - likely per row, per page: `(best0_score, best0_idx, best1_score, best1_idx)`
-
-2. Decide where the state lives during compute.
-   - registers first if possible
-   - only spill compact survivor state, not all token scores
-
-3. Replace the split-wide shared-memory reducer.
-   - remove `split_scores_smem`
-   - remove `split_indices_smem`
-   - remove the named-barrier-based page rescans if possible
+   - keep this state register-resident for as long as possible
 
 4. Keep the stage-1 output contract initially.
    - continue writing `[rows, num_chunks, 128]`
