@@ -11,6 +11,8 @@
 #include "../jit_kernels/impls/smxx_clean_logits.hpp"
 #endif
 
+#include <limits>
+
 #include "layout.hpp"
 
 namespace deep_gemm::attention {
@@ -428,6 +430,135 @@ static torch::Tensor fp8_paged_mqa_logits(const torch::Tensor& q,
                                     context_lens, block_table, schedule_meta,
                                     max_context_len, clean_logits, torch::kFloat, indices);
 }
+
+static std::tuple<torch::Tensor, torch::Tensor> fp8_paged_mqa_page_survivor(
+    const std::tuple<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const torch::Tensor& fused_kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    const torch::Tensor& schedule_meta,
+    const int& max_context_len,
+    const std::optional<torch::Tensor>& indices) {
+    const auto [q_fp, q_sf] = q;
+    DG_HOST_ASSERT(not q_sf.has_value());
+
+    torch::Tensor kv_cache, kv_cache_sf;
+    int batch_size, next_n, num_heads, head_dim;
+    int num_kv_blocks, block_kv;
+    int kv_cache_stride_bytes;
+    const int block_table_stride = block_table.stride(0);
+    const int num_sms = device_runtime->get_num_sms();
+    const auto arch_major = device_runtime->get_arch_major();
+
+    DG_HOST_ASSERT(arch_major == 10);
+
+    std::tie(batch_size, next_n, num_heads, head_dim) = get_shape<4>(q_fp);
+    DG_HOST_ASSERT(next_n >= 1);
+    DG_HOST_ASSERT(num_heads == 8 or num_heads == 16 or num_heads == 32 or num_heads == 64);
+    DG_HOST_ASSERT(head_dim == 32 or head_dim == 64 or head_dim == 128);
+    DG_HOST_ASSERT(q_fp.is_contiguous());
+    DG_HOST_ASSERT(q_fp.scalar_type() == torch::kFloat8_e4m3fn);
+
+    int num_heads_kv, head_dim_with_sf;
+    std::tie(num_kv_blocks, block_kv, num_heads_kv, head_dim_with_sf) = get_shape<4>(fused_kv_cache);
+    DG_HOST_ASSERT(block_kv == 64);
+    DG_HOST_ASSERT(num_heads_kv == 1 and head_dim_with_sf == head_dim + static_cast<int>(sizeof(float)));
+    DG_HOST_ASSERT(fused_kv_cache.stride(1) == head_dim_with_sf and fused_kv_cache.stride(3) == 1);
+    DG_HOST_ASSERT(fused_kv_cache.scalar_type() == torch::kByte);
+
+    kv_cache_stride_bytes = fused_kv_cache.stride(0);
+    DG_HOST_ASSERT(kv_cache_stride_bytes % sizeof(float) == 0);
+    kv_cache = torch::from_blob(
+        fused_kv_cache.data_ptr(),
+        {num_kv_blocks, block_kv, head_dim},
+        {kv_cache_stride_bytes, head_dim, 1},
+        torch::TensorOptions().dtype(torch::kFloat8_e4m3fn)
+    );
+    kv_cache_sf = torch::from_blob(
+        fused_kv_cache.data_ptr<uint8_t>() + block_kv * head_dim,
+        {num_kv_blocks, block_kv},
+        {kv_cache_stride_bytes / static_cast<int>(sizeof(float)), 1},
+        torch::TensorOptions().dtype(torch::kFloat32)
+    );
+
+    auto [weights_rows, weights_heads] = get_shape<2>(weights);
+    DG_HOST_ASSERT(weights_rows == batch_size * next_n and weights_heads == num_heads);
+    DG_HOST_ASSERT(weights.stride(1) == 1);
+    DG_HOST_ASSERT(weights.scalar_type() == torch::kFloat or weights.scalar_type() == torch::kBFloat16);
+
+    auto [block_table_batch_size, _max_block_len] = get_shape<2>(block_table);
+    DG_HOST_ASSERT(block_table_batch_size == batch_size);
+    DG_HOST_ASSERT(block_table.stride(1) == 1);
+    DG_HOST_ASSERT(block_table.scalar_type() == torch::kInt);
+
+    const bool is_varlen = indices.has_value();
+    const auto indices_tensor = indices.value_or(torch::Tensor());
+    if (is_varlen) {
+        DG_HOST_ASSERT(next_n == 1);
+        DG_HOST_ASSERT(indices_tensor.dim() == 1 and indices_tensor.size(0) == batch_size);
+        DG_HOST_ASSERT(indices_tensor.is_contiguous());
+        DG_HOST_ASSERT(indices_tensor.scalar_type() == torch::kInt);
+    }
+
+    auto [schedule_meta_size, meta_info_size] = get_shape<2>(schedule_meta);
+    DG_HOST_ASSERT(schedule_meta_size == num_sms + 1 and meta_info_size == 2);
+    DG_HOST_ASSERT(schedule_meta.is_contiguous());
+    DG_HOST_ASSERT(schedule_meta.scalar_type() == torch::kInt);
+
+    DG_HOST_ASSERT(context_lens.dim() == 2);
+    const bool is_context_lens_2d = true;
+    const auto [context_batch_size, context_next_n] = get_shape<2>(context_lens);
+    DG_HOST_ASSERT(context_batch_size == batch_size and context_next_n == next_n);
+    DG_HOST_ASSERT(context_lens.is_contiguous());
+    DG_HOST_ASSERT(context_lens.scalar_type() == torch::kInt);
+
+    constexpr int split_kv = 256;
+    constexpr int splits_per_chunk = 16;
+    constexpr int survivors_per_page = 2;
+    constexpr int chunk_kv = split_kv * splits_per_chunk;
+    constexpr int pages_per_split = split_kv / 64;
+    constexpr int chunk_slots = splits_per_chunk * pages_per_split * survivors_per_page;
+    const auto num_chunks = math::ceil_div(max_context_len, chunk_kv);
+
+    auto survivor_scores = torch::full(
+        {batch_size * next_n, num_chunks, chunk_slots},
+        -std::numeric_limits<float>::infinity(),
+        q_fp.options().dtype(torch::kFloat32));
+    auto survivor_indices = torch::full(
+        {batch_size * next_n, num_chunks, chunk_slots},
+        -1,
+        q_fp.options().dtype(torch::kInt));
+
+    sm100_paged_mqa_page_survivor(
+        q_fp,
+        kv_cache,
+        kv_cache_sf,
+        weights,
+        context_lens,
+        survivor_scores,
+        survivor_indices,
+        block_table,
+        indices_tensor,
+        schedule_meta,
+        batch_size,
+        batch_size * next_n,
+        next_n,
+        num_heads,
+        head_dim,
+        num_kv_blocks,
+        block_kv,
+        is_context_lens_2d,
+        is_varlen,
+        survivor_scores.stride(0),
+        survivor_scores.stride(1),
+        block_table_stride,
+        num_sms,
+        split_kv,
+        splits_per_chunk,
+        survivors_per_page);
+    return {survivor_scores, survivor_indices};
+}
 #endif
 
 static void register_apis(pybind11::module_& m) {
@@ -452,6 +583,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("max_context_len"),
           py::arg("clean_logits") = false,
           py::arg("logits_dtype") = torch::kFloat32,
+          py::arg("indices") = std::nullopt);
+    m.def("fp8_paged_mqa_page_survivor", &fp8_paged_mqa_page_survivor,
+          py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
+          py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
+          py::arg("max_context_len"),
           py::arg("indices") = std::nullopt);
     // Legacy API
     m.def("fp8_mqa_logits", &fp8_mqa_logits,

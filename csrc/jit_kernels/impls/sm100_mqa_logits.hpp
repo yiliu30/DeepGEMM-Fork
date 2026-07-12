@@ -514,4 +514,196 @@ static void sm100_paged_mqa_logits(const bool& is_fp4,
     SM100PagedMQALogitsRuntime::launch(runtime, args);
 }
 
+class SM100PagedMQAPageSurvivorRuntime final: public LaunchRuntime<SM100PagedMQAPageSurvivorRuntime> {
+public:
+    struct Args {
+        int num_q_tokens_total;
+        int tokens_per_request;
+        int num_heads;
+        int head_dim;
+        int page_kv;
+        bool is_context_lens_2d;
+        bool is_varlen;
+        int block_table_stride;
+        int survivor_row_stride;
+        int survivor_chunk_stride;
+
+        int num_q_stages;
+        int num_kv_stages;
+        int split_kv;
+        int splits_per_chunk;
+        int survivors_per_page;
+
+        int* context_lens;
+        float* survivor_scores;
+        int* survivor_indices;
+        int* block_table;
+        int* indices;
+        int* schedule_meta;
+
+        CUtensorMap tensor_map_q;
+        CUtensorMap tensor_map_kv;
+        CUtensorMap tensor_map_sf_kv;
+        CUtensorMap tensor_map_weights;
+        at::ScalarType weights_dtype;
+
+        int num_specialized_threads;
+        int num_math_threads;
+
+        LaunchArgs launch_args;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/sm100_mqa_logits.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&sm100_paged_mqa_page_survivor<
+        {},
+        {}, {},
+        {}, {},
+        {}, {},
+        {}, {},
+        {}, {},
+        {}, {},
+        {}
+    >);
+}};
+)", args.tokens_per_request, args.num_heads,
+    args.head_dim, args.page_kv,
+    args.is_context_lens_2d, args.is_varlen ? "true" : "false",
+    args.num_q_stages, args.num_kv_stages,
+    args.split_kv, args.splits_per_chunk, args.survivors_per_page,
+    args.num_specialized_threads, args.num_math_threads,
+    args.weights_dtype == torch::kBFloat16 ? "__nv_bfloat16" : "float");
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+        DG_CUDA_UNIFIED_CHECK(launch_kernel(kernel, config,
+            args.num_q_tokens_total,
+            args.survivor_row_stride, args.survivor_chunk_stride, args.block_table_stride,
+            args.context_lens, args.survivor_scores, args.survivor_indices,
+            args.block_table, args.indices, args.schedule_meta,
+            args.tensor_map_q, args.tensor_map_kv, args.tensor_map_sf_kv, args.tensor_map_weights
+        ));
+    }
+};
+
+static void sm100_paged_mqa_page_survivor(const torch::Tensor& q,
+                                          const torch::Tensor& kv_cache,
+                                          const torch::Tensor& kv_cache_sf,
+                                          const torch::Tensor& weights,
+                                          const torch::Tensor& context_lens,
+                                          const torch::Tensor& survivor_scores,
+                                          const torch::Tensor& survivor_indices,
+                                          const torch::Tensor& block_table,
+                                          const torch::Tensor& indices,
+                                          const torch::Tensor& schedule_meta,
+                                          const int& num_requests, const int& num_q_tokens_total,
+                                          const int& tokens_per_request,
+                                          const int& num_heads, const int& head_dim,
+                                          const int& num_kv_blocks, const int& page_kv,
+                                          const bool& is_context_lens_2d,
+                                          const bool& is_varlen,
+                                          const int& survivor_row_stride,
+                                          const int& survivor_chunk_stride,
+                                          const int& block_table_stride,
+                                          const int& num_sms,
+                                          const int& split_kv,
+                                          const int& splits_per_chunk,
+                                          const int& survivors_per_page) {
+    const int num_specialized_threads = 128;
+    const int num_math_threads = 2 * 128;
+    const int num_q_stages = 3;
+    const int num_kv_stages = 5;
+    DG_HOST_ASSERT(page_kv == 64);
+    DG_HOST_ASSERT(split_kv == 256);
+    DG_HOST_ASSERT(splits_per_chunk == 16);
+    DG_HOST_ASSERT(survivors_per_page == 2);
+    DG_HOST_ASSERT(128 % num_heads == 0);
+    const int block_q = 128 / num_heads;
+
+    CUtensorMap tensor_map_q = make_tma_2d_desc(q, head_dim, num_requests * tokens_per_request * num_heads,
+                                                head_dim, block_q * num_heads,
+                                                static_cast<int>(q.stride(2)),
+                                                head_dim);
+    CUtensorMap tensor_map_kv = make_tma_3d_desc(kv_cache, head_dim, page_kv, num_kv_blocks,
+                                                 head_dim, page_kv, 1,
+                                                 static_cast<int>(kv_cache.stride(1)),
+                                                 static_cast<int>(kv_cache.stride(0)),
+                                                 head_dim);
+    CUtensorMap tensor_map_sf_kv = make_tma_2d_desc(kv_cache_sf, page_kv, num_kv_blocks,
+                                                    page_kv, 1,
+                                                    static_cast<int>(kv_cache_sf.stride(0)), 0);
+    const auto tensor_map_weights = make_tma_2d_desc(weights, num_heads, num_requests * tokens_per_request,
+                                                     num_heads, block_q,
+                                                     static_cast<int>(weights.stride(0)), 0);
+
+    constexpr int split_temp_bytes = 256 * (static_cast<int>(sizeof(float)) + static_cast<int>(sizeof(int32_t)));
+    int smem_size = 0;
+    const auto dispatch_heads = [&](auto&& fn) {
+        switch (num_heads) {
+            case 8:  return fn(cute::C<8>{});
+            case 16: return fn(cute::C<16>{});
+            case 32: return fn(cute::C<32>{});
+            case 64: return fn(cute::C<64>{});
+            default: DG_HOST_UNREACHABLE("Unsupported num_heads for paged MQA page survivor");
+        }
+    };
+    DG_HOST_ASSERT(head_dim == 32 or head_dim == 64 or head_dim == 128);
+    smem_size = dispatch_heads([&](auto h) {
+        constexpr int H = decltype(h)::value;
+        switch (head_dim) {
+            case 32:
+                return static_cast<int>(sizeof(layout::MQALogitsSharedStorage<false, H, 32, 128 / H, 256, 3, 5, 3>)) + split_temp_bytes;
+            case 64:
+                return static_cast<int>(sizeof(layout::MQALogitsSharedStorage<false, H, 64, 128 / H, 256, 3, 5, 3>)) + split_temp_bytes;
+            case 128:
+                return static_cast<int>(sizeof(layout::MQALogitsSharedStorage<false, H, 128, 128 / H, 256, 3, 5, 3>)) + split_temp_bytes;
+            default:
+                DG_HOST_UNREACHABLE("Unsupported head_dim for FP8 paged MQA page survivor");
+        }
+    });
+    DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
+
+    const SM100PagedMQAPageSurvivorRuntime::Args args = {
+        .num_q_tokens_total = num_q_tokens_total,
+        .tokens_per_request = tokens_per_request,
+        .num_heads = num_heads,
+        .head_dim = head_dim,
+        .page_kv = page_kv,
+        .is_context_lens_2d = is_context_lens_2d,
+        .is_varlen = is_varlen,
+        .block_table_stride = block_table_stride,
+        .survivor_row_stride = survivor_row_stride,
+        .survivor_chunk_stride = survivor_chunk_stride,
+        .num_q_stages = num_q_stages,
+        .num_kv_stages = num_kv_stages,
+        .split_kv = split_kv,
+        .splits_per_chunk = splits_per_chunk,
+        .survivors_per_page = survivors_per_page,
+        .context_lens = context_lens.data_ptr<int>(),
+        .survivor_scores = survivor_scores.data_ptr<float>(),
+        .survivor_indices = survivor_indices.data_ptr<int>(),
+        .block_table = block_table.data_ptr<int>(),
+        .indices = is_varlen ? indices.data_ptr<int>() : nullptr,
+        .schedule_meta = schedule_meta.data_ptr<int>(),
+        .tensor_map_q = tensor_map_q,
+        .tensor_map_kv = tensor_map_kv,
+        .tensor_map_sf_kv = tensor_map_sf_kv,
+        .tensor_map_weights = tensor_map_weights,
+        .weights_dtype = weights.scalar_type(),
+        .num_specialized_threads = num_specialized_threads,
+        .num_math_threads = num_math_threads,
+        .launch_args = LaunchArgs(num_sms,
+                                  num_specialized_threads + num_math_threads,
+                                  smem_size)
+    };
+    const auto code = SM100PagedMQAPageSurvivorRuntime::generate(args);
+    const auto runtime = compiler->build("sm100_paged_mqa_page_survivor", code);
+    SM100PagedMQAPageSurvivorRuntime::launch(runtime, args);
+}
+
 } // namespace deep_gemm

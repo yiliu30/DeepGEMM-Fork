@@ -173,7 +173,8 @@ template <bool kHasIndices> struct SM100IndicesStorage { const uint32_t* indices
 template <> struct SM100IndicesStorage<false> {};
 
 template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
-          uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t PAGE_KV, uint32_t kSplitsPerChunk>
+          uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t PAGE_KV, uint32_t kSplitsPerChunk,
+          bool kClampSingleBlockChunks = false>
 struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
     // SchedulerConcept descriptors
     static constexpr bool kIsPaged = true;
@@ -261,8 +262,8 @@ struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
         cur_request_num_kv_pages = cur.num_kv_pages;
         kv_split_base = cur_kv_split_base;
         const uint32_t remaining = upper - cur_kv_split_base;   // upper > cur_kv_split_base (guarded by `done`)
-        num_kv_splits = (cur.num_q_blocks == 1) ? remaining
-                                               : (remaining < kSplitsPerChunk ? remaining : kSplitsPerChunk);
+        const uint32_t clamped = (remaining < kSplitsPerChunk ? remaining : kSplitsPerChunk);
+        num_kv_splits = (kClampSingleBlockChunks or cur.num_q_blocks != 1) ? clamped : remaining;
 
         // Advance in Q-block, chunk, request order
         ++ cur_q_block_in_request;
@@ -312,6 +313,10 @@ struct SM100PagedMQALogitsScheduler : SM100IndicesStorage<kIsVarlen> {
 
     CUTLASS_DEVICE uint32_t get_logits_row(const uint32_t&, const uint32_t& token_idx) const {
         return cur_q_block_token_base + token_idx;
+    }
+
+    CUTLASS_DEVICE uint32_t get_row_context_len(const uint32_t&, const uint32_t& token_idx) const {
+        return context_lens[cur_q_block_token_base + token_idx];
     }
 
     CUTLASS_DEVICE uint32_t get_logits_col(const uint32_t& kv_split_base,

@@ -111,6 +111,12 @@ out_ij = out_ij.sum()  # Scalar
 
 For more details and the paged version `fp8_paged_mqa_logits`, please refer to `tests/test_attention.py`.
 
+For the experimental stage-1 paged page-survivor path, see:
+
+- `docs/paged_mqa_page_survivor_background.md`
+- `docs/paged_mqa_page_survivor_stage1.md`
+- `docs/paged_mqa_page_survivor_handoff.md`
+
 #### Mega MoE
 
 Mega MoE fuses and overlaps EP dispatch, linear 1 (FP8xFP4), SwiGLU, linear 2 (FP8xFP4), and EP combine into a single mega-kernel, overlapping NVLink communication and tensor core computation. It requires multi-process launch with symmetric memory. Usage:

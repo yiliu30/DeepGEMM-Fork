@@ -72,6 +72,13 @@ try:
         transform_sf_into_required_layout,
     )
 
+    from .attention_survivor import (
+        fp8_paged_mqa_page_survivor,
+        fp8_paged_mqa_survivor,
+        merge_chunk_survivors_exact,
+        reference_page_survivors_from_logits,
+    )
+
     # Some alias for legacy supports
     # TODO: remove these later
     fp8_m_grouped_gemm_nt_masked = m_grouped_fp8_gemm_nt_masked

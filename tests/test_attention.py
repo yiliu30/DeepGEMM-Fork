@@ -486,6 +486,537 @@ def test_paged_mqa_logits():
     print()
 
 
+def test_paged_mqa_survivor_prototype():
+
+    def kv_cache_cast_to_fp8(x: torch.Tensor) -> torch.Tensor:
+        num_blocks, block_size, num_heads, head_dim = x.shape
+        assert num_heads == 1
+        x_amax = x.abs().float().amax(dim=3, keepdim=True).clamp(1e-4)
+        sf = x_amax / 448.0
+        x_scaled = (x * (1.0 / sf)).to(torch.float8_e4m3fn)
+
+        x_fp8 = torch.empty(
+            (num_blocks, block_size * (head_dim + 4)),
+            device=x.device,
+            dtype=torch.uint8,
+        )
+        x_fp8[:, :block_size * head_dim] = x_scaled.view(
+            num_blocks, block_size * head_dim
+        ).view(torch.uint8)
+        x_fp8[:, block_size * head_dim:] = sf.view(
+            num_blocks, block_size
+        ).view(torch.uint8)
+        return x_fp8.view(num_blocks, block_size, num_heads, head_dim + 4)
+
+    print('Testing FP8 Paged MQA Survivor Prototype:')
+    if get_arch_major() != 10:
+        print(' > Skip: survivor prototype is SM100-only')
+        return
+
+    cases = [
+        dict(
+            is_varlen=False,
+            raw_batch_size=8,
+            next_n=4,
+            max_tokens_per_batch=None,
+            block_kv=64,
+            num_heads=8,
+            head_dim=64,
+            avg_kv=8192,
+            chunk_kv=4096,
+            topk=128,
+        ),
+        dict(
+            is_varlen=True,
+            raw_batch_size=32,
+            next_n=1,
+            max_tokens_per_batch=4,
+            block_kv=64,
+            num_heads=8,
+            head_dim=64,
+            avg_kv=4096,
+            chunk_kv=2048,
+            topk=64,
+        ),
+    ]
+
+    for case in cases:
+        is_varlen = case['is_varlen']
+        raw_batch_size = case['raw_batch_size']
+        raw_next_n = case['next_n']
+        block_kv = case['block_kv']
+        num_heads = case['num_heads']
+        head_dim = case['head_dim']
+        avg_kv = case['avg_kv']
+        chunk_kv = case['chunk_kv']
+        topk = case['topk']
+
+        if is_varlen:
+            tokens_per_seq = torch.randint(
+                1,
+                case['max_tokens_per_batch'] + 1,
+                (raw_batch_size,),
+                device='cuda',
+                dtype=torch.int,
+            )
+            indices = torch.arange(
+                raw_batch_size, device='cuda', dtype=torch.int
+            ).repeat_interleave(tokens_per_seq)
+            batch_size, next_n = tokens_per_seq.sum().item(), 1
+        else:
+            tokens_per_seq, indices = None, None
+            batch_size, next_n = raw_batch_size, raw_next_n
+
+        q = torch.randn(
+            (batch_size, next_n, num_heads, head_dim),
+            device='cuda',
+            dtype=torch.bfloat16,
+        )
+        weights = torch.randn(
+            (batch_size * next_n, num_heads),
+            device='cuda',
+            dtype=torch.float,
+        )
+        base_context_lens = torch.randint(
+            int(0.8 * avg_kv),
+            int(1.2 * avg_kv),
+            (raw_batch_size,),
+            device='cuda',
+            dtype=torch.int,
+        )
+
+        max_ctx_len_per_seq = base_context_lens + (
+            (tokens_per_seq - 1) if is_varlen else 0
+        )
+        if is_varlen:
+            context_lens_nextn = base_context_lens.repeat_interleave(tokens_per_seq)
+            offsets_within_seq = torch.cat([
+                torch.arange(n.item(), device='cuda', dtype=torch.int)
+                for n in tokens_per_seq
+            ])
+            context_lens_nextn = (
+                context_lens_nextn + offsets_within_seq
+            ).view(-1, 1)
+        else:
+            offsets_within_seq = None
+            context_lens_nextn = (
+                (base_context_lens.unsqueeze(1) + 1)
+                * torch.rand(raw_batch_size, next_n, device='cuda')
+            ).int()
+            context_lens_nextn[:, -1] = base_context_lens
+
+        num_blocks_per_query = ceil_div(max_ctx_len_per_seq, block_kv)
+        max_model_len = num_blocks_per_query.max().item() * block_kv
+        num_total_blocks = num_blocks_per_query.sum().item()
+        kv_cache = torch.randn(
+            (num_total_blocks, block_kv, 1, head_dim),
+            device='cuda',
+            dtype=torch.bfloat16,
+        )
+        block_table = torch.zeros(
+            (raw_batch_size, num_blocks_per_query.max().item()),
+            device='cuda',
+            dtype=torch.int,
+        )
+        block_idx_pool = torch.randperm(
+            num_total_blocks, device='cuda', dtype=torch.int
+        )
+        offset = 0
+        for i, num_blocks in enumerate(num_blocks_per_query.tolist()):
+            block_table[i, :num_blocks] = block_idx_pool[offset: offset + num_blocks]
+            offset += num_blocks
+        if is_varlen:
+            block_table = block_table.repeat_interleave(tokens_per_seq, dim=0)
+
+        q_fp8 = q.to(torch.float8_e4m3fn)
+        kv_fp8 = kv_cache_cast_to_fp8(kv_cache)
+        baseline_schedule = deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens_nextn,
+            block_kv,
+            deep_gemm.get_num_sms(),
+            indices=indices,
+        )
+        baseline_logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            q=(q_fp8, None),
+            kv_cache=kv_fp8,
+            weights=weights,
+            context_lens=context_lens_nextn,
+            block_table=block_table,
+            schedule_meta=baseline_schedule,
+            max_context_len=max_model_len,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+            indices=indices,
+        )
+        baseline_valid = (
+            torch.arange(max_model_len, device='cuda').unsqueeze(0)
+            < context_lens_nextn.view(-1, 1)
+        )
+        baseline_logits = baseline_logits.masked_fill(
+            ~baseline_valid, float('-inf')
+        )
+
+        survivor_scores, survivor_indices = deep_gemm.fp8_paged_mqa_survivor(
+            q=q_fp8,
+            kv_cache=kv_fp8,
+            weights=weights,
+            context_lens=context_lens_nextn,
+            block_table=block_table,
+            max_context_len=max_model_len,
+            topk=topk,
+            chunk_kv=chunk_kv,
+            indices=indices,
+        )
+        merged_scores, merged_indices = deep_gemm.merge_chunk_survivors_exact(
+            survivor_scores,
+            survivor_indices,
+            topk=topk,
+        )
+
+        ref_scores, ref_indices = torch.topk(
+            baseline_logits,
+            k=topk,
+            dim=-1,
+            largest=True,
+            sorted=True,
+        )
+        ref_indices = ref_indices.to(torch.int32)
+        invalid = ref_scores == float('-inf')
+        ref_indices = ref_indices.masked_fill(invalid, -1)
+
+        gathered_scores = torch.where(
+            merged_indices >= 0,
+            baseline_logits.gather(1, merged_indices.clamp_min(0).to(torch.int64)),
+            torch.full_like(merged_scores, float('-inf')),
+        )
+        diff = calc_diff(
+            merged_scores.masked_fill(invalid, 0),
+            ref_scores.masked_fill(invalid, 0),
+        )
+        gathered_diff = calc_diff(
+            gathered_scores.masked_fill(invalid, 0),
+            ref_scores.masked_fill(invalid, 0),
+        )
+
+        assert survivor_scores.shape == (
+            batch_size * next_n,
+            ceil_div(max_model_len, chunk_kv),
+            topk,
+        )
+        assert survivor_indices.shape == survivor_scores.shape
+        assert torch.equal(merged_indices < 0, invalid)
+        assert diff < 1e-6, f'Survivor score diff: {diff}'
+        assert gathered_diff < 1e-6, f'Selected score diff: {gathered_diff}'
+        assert (
+            (merged_indices[merged_indices >= 0] < max_model_len).all().item()
+        ), 'Merged survivor index out of range'
+
+        print(
+            f" > VAR={int(is_varlen):1d}, PAGE_KV={block_kv:2}, "
+            f"BSZ={raw_batch_size:3}, NextN={raw_next_n:2}, "
+            f"H={num_heads:2}, D={head_dim:3}, L={avg_kv:5}, "
+            f"chunk={chunk_kv:4}, topk={topk:3}, "
+            f"chunks={survivor_scores.size(1):2}"
+        )
+
+        del (
+            q,
+            q_fp8,
+            kv_cache,
+            kv_fp8,
+            weights,
+            base_context_lens,
+            context_lens_nextn,
+            max_ctx_len_per_seq,
+            num_blocks_per_query,
+            block_table,
+            block_idx_pool,
+            baseline_schedule,
+            baseline_logits,
+            ref_scores,
+            ref_indices,
+            survivor_scores,
+            survivor_indices,
+            merged_scores,
+            merged_indices,
+            gathered_scores,
+        )
+        if is_varlen:
+            del tokens_per_seq, indices, offsets_within_seq
+        torch.cuda.empty_cache()
+    print()
+
+
+def test_paged_mqa_page_survivor():
+
+    def kv_cache_cast_to_fp8(x: torch.Tensor) -> torch.Tensor:
+        num_blocks, block_size, num_heads, head_dim = x.shape
+        assert num_heads == 1
+        x_amax = x.abs().float().amax(dim=3, keepdim=True).clamp(1e-4)
+        sf = x_amax / 448.0
+        x_scaled = (x * (1.0 / sf)).to(torch.float8_e4m3fn)
+
+        x_fp8 = torch.empty(
+            (num_blocks, block_size * (head_dim + 4)),
+            device=x.device,
+            dtype=torch.uint8,
+        )
+        x_fp8[:, :block_size * head_dim] = x_scaled.view(
+            num_blocks, block_size * head_dim
+        ).view(torch.uint8)
+        x_fp8[:, block_size * head_dim:] = sf.view(
+            num_blocks, block_size
+        ).view(torch.uint8)
+        return x_fp8.view(num_blocks, block_size, num_heads, head_dim + 4)
+
+    def recall_and_mass(
+        approx_indices: torch.Tensor,
+        ref_indices: torch.Tensor,
+        ref_scores: torch.Tensor,
+    ) -> Tuple[float, float]:
+        matched = 0
+        total = 0
+        matched_mass = 0.0
+        total_mass = 0.0
+        for row in range(ref_indices.size(0)):
+            valid = ref_indices[row] >= 0
+            if not valid.any().item():
+                continue
+            row_ref_indices = ref_indices[row, valid].tolist()
+            row_ref_scores = ref_scores[row, valid]
+            row_shift = float(row_ref_scores.max().item())
+            row_mass = torch.exp(row_ref_scores - row_shift)
+            ref_set = set(row_ref_indices)
+            approx_set = set(approx_indices[row, approx_indices[row] >= 0].tolist())
+            matched_set = ref_set & approx_set
+            matched += len(matched_set)
+            total += len(ref_set)
+            total_mass += float(row_mass.sum().item())
+            for idx, mass in zip(row_ref_indices, row_mass.tolist()):
+                if idx in matched_set:
+                    matched_mass += mass
+        return matched / total if total else 1.0, matched_mass / total_mass if total_mass else 1.0
+
+    print('Testing FP8 Paged MQA Page Survivor:')
+    if get_arch_major() != 10:
+        print(' > Skip: page survivor is SM100-only')
+        return
+
+    cases = [
+        dict(
+            is_varlen=False,
+            raw_batch_size=4,
+            next_n=8,
+            max_tokens_per_batch=None,
+            block_kv=64,
+            num_heads=8,
+            head_dim=64,
+            avg_kv=8192,
+            topk=128,
+        ),
+    ]
+
+    for case in cases:
+        is_varlen = case['is_varlen']
+        raw_batch_size = case['raw_batch_size']
+        raw_next_n = case['next_n']
+        block_kv = case['block_kv']
+        num_heads = case['num_heads']
+        head_dim = case['head_dim']
+        avg_kv = case['avg_kv']
+        topk = case['topk']
+
+        if is_varlen:
+            tokens_per_seq = torch.randint(
+                1,
+                case['max_tokens_per_batch'] + 1,
+                (raw_batch_size,),
+                device='cuda',
+                dtype=torch.int,
+            )
+            indices = torch.arange(
+                raw_batch_size, device='cuda', dtype=torch.int
+            ).repeat_interleave(tokens_per_seq)
+            batch_size, next_n = tokens_per_seq.sum().item(), 1
+        else:
+            tokens_per_seq, indices = None, None
+            batch_size, next_n = raw_batch_size, raw_next_n
+
+        q = torch.randn(
+            (batch_size, next_n, num_heads, head_dim),
+            device='cuda',
+            dtype=torch.bfloat16,
+        )
+        weights = torch.randn(
+            (batch_size * next_n, num_heads),
+            device='cuda',
+            dtype=torch.float,
+        )
+        base_context_lens = torch.randint(
+            int(0.8 * avg_kv),
+            int(1.2 * avg_kv),
+            (raw_batch_size,),
+            device='cuda',
+            dtype=torch.int,
+        )
+
+        max_ctx_len_per_seq = base_context_lens + (
+            (tokens_per_seq - 1) if is_varlen else 0
+        )
+        if is_varlen:
+            context_lens_nextn = base_context_lens.repeat_interleave(tokens_per_seq)
+            offsets_within_seq = torch.cat([
+                torch.arange(n.item(), device='cuda', dtype=torch.int)
+                for n in tokens_per_seq
+            ])
+            context_lens_nextn = (
+                context_lens_nextn + offsets_within_seq
+            ).view(-1, 1)
+        else:
+            offsets_within_seq = None
+            context_lens_nextn = (
+                (base_context_lens.unsqueeze(1) + 1)
+                * torch.rand(raw_batch_size, next_n, device='cuda')
+            ).int()
+            context_lens_nextn[:, -1] = base_context_lens
+
+        num_blocks_per_query = ceil_div(max_ctx_len_per_seq, block_kv)
+        max_model_len = num_blocks_per_query.max().item() * block_kv
+        num_total_blocks = num_blocks_per_query.sum().item()
+        kv_cache = torch.randn(
+            (num_total_blocks, block_kv, 1, head_dim),
+            device='cuda',
+            dtype=torch.bfloat16,
+        )
+        block_table = torch.zeros(
+            (raw_batch_size, num_blocks_per_query.max().item()),
+            device='cuda',
+            dtype=torch.int,
+        )
+        block_idx_pool = torch.randperm(
+            num_total_blocks, device='cuda', dtype=torch.int
+        )
+        offset = 0
+        for i, num_blocks in enumerate(num_blocks_per_query.tolist()):
+            block_table[i, :num_blocks] = block_idx_pool[offset: offset + num_blocks]
+            offset += num_blocks
+        if is_varlen:
+            block_table = block_table.repeat_interleave(tokens_per_seq, dim=0)
+
+        q_fp8 = q.to(torch.float8_e4m3fn)
+        kv_fp8 = kv_cache_cast_to_fp8(kv_cache)
+        baseline_schedule = deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens_nextn,
+            block_kv,
+            deep_gemm.get_num_sms(),
+            indices=indices,
+        )
+        baseline_logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            q=(q_fp8, None),
+            kv_cache=kv_fp8,
+            weights=weights,
+            context_lens=context_lens_nextn,
+            block_table=block_table,
+            schedule_meta=baseline_schedule,
+            max_context_len=max_model_len,
+            clean_logits=False,
+            logits_dtype=torch.float32,
+            indices=indices,
+        )
+        baseline_valid = (
+            torch.arange(max_model_len, device='cuda').unsqueeze(0)
+            < context_lens_nextn.view(-1, 1)
+        )
+        baseline_logits = baseline_logits.masked_fill(
+            ~baseline_valid, float('-inf')
+        )
+
+        fused_scores, fused_indices = deep_gemm.fp8_paged_mqa_page_survivor(
+            q=q_fp8,
+            kv_cache=kv_fp8,
+            weights=weights,
+            context_lens=context_lens_nextn,
+            block_table=block_table,
+            schedule_meta=baseline_schedule,
+            max_context_len=max_model_len,
+            indices=indices,
+        )
+        ref_page_scores, ref_page_indices = deep_gemm.reference_page_survivors_from_logits(
+            baseline_logits,
+            context_lens_nextn,
+        )
+        merged_scores, merged_indices = deep_gemm.merge_chunk_survivors_exact(
+            fused_scores,
+            fused_indices,
+            topk=topk,
+        )
+
+        ref_scores, ref_indices = torch.topk(
+            baseline_logits,
+            k=topk,
+            dim=-1,
+            largest=True,
+            sorted=True,
+        )
+        ref_indices = ref_indices.to(torch.int32)
+        invalid = ref_scores == float('-inf')
+        ref_indices = ref_indices.masked_fill(invalid, -1)
+        recall, mass_recall = recall_and_mass(merged_indices, ref_indices, ref_scores)
+
+        assert fused_scores.shape == ref_page_scores.shape
+        assert fused_indices.shape == ref_page_indices.shape
+        assert calc_diff(fused_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+                         ref_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0)) < 1e-6
+        flat_fused_indices = fused_indices.reshape(fused_indices.size(0), -1)
+        gathered_page_scores = torch.where(
+            flat_fused_indices >= 0,
+            baseline_logits.gather(1, flat_fused_indices.clamp_min(0).to(torch.int64)),
+            torch.full_like(flat_fused_indices, float('-inf'), dtype=fused_scores.dtype),
+        ).reshape_as(fused_scores)
+        assert calc_diff(
+            gathered_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+            ref_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+        ) < 1e-6
+        assert (
+            (merged_indices[merged_indices >= 0] < max_model_len).all().item()
+        ), 'Merged page survivor index out of range'
+
+        print(
+            f" > VAR={int(is_varlen):1d}, PAGE_KV={block_kv:2}, "
+            f"BSZ={raw_batch_size:3}, NextN={raw_next_n:2}, "
+            f"H={num_heads:2}, D={head_dim:3}, L={avg_kv:5}, "
+            f"slots={fused_scores.size(-1):3}, "
+            f"recall@{topk}={recall:.4f}, mass={mass_recall:.4f}"
+        )
+
+        del (
+            q,
+            q_fp8,
+            kv_cache,
+            kv_fp8,
+            weights,
+            base_context_lens,
+            context_lens_nextn,
+            max_ctx_len_per_seq,
+            num_blocks_per_query,
+            block_table,
+            block_idx_pool,
+            baseline_schedule,
+            baseline_logits,
+            fused_scores,
+            fused_indices,
+            ref_page_scores,
+            ref_page_indices,
+            gathered_page_scores,
+            merged_scores,
+            merged_indices,
+            ref_scores,
+            ref_indices,
+        )
+        if is_varlen:
+            del tokens_per_seq, indices, offsets_within_seq
+        torch.cuda.empty_cache()
+    print()
 
 
 if __name__ == '__main__':
@@ -495,3 +1026,5 @@ if __name__ == '__main__':
     test_gemm_skip_head_mid()
     test_mqa_logits()
     test_paged_mqa_logits()
+    test_paged_mqa_survivor_prototype()
+    test_paged_mqa_page_survivor()
