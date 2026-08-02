@@ -64,15 +64,16 @@ struct RequestInfo {
     }
 };
 
-// Metadata kernel balances work across SMs via a prefix sum over request work
+// Metadata kernel balances work across schedule units via a prefix sum over request work.
+// The schedule unit is usually one SM, but clustered experiments can map one work unit to
+// one CTA cluster instead.
 template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
-          uint32_t BLOCK_Q, uint32_t SPLIT_KV, uint32_t kNumSMs>
-CUTLASS_GLOBAL __launch_bounds__(256, 1)
-void sm100_paged_mqa_logits_metadata(const uint32_t num_requests,
-                                     const uint32_t num_q_tokens_total,
-                                     const uint32_t* context_lens,
-                                     const uint32_t* indices,
-                                     uint32_t* schedule_meta) {
+          uint32_t BLOCK_Q, uint32_t SPLIT_KV, uint32_t kNumScheduleUnits>
+CUTLASS_DEVICE void sm100_paged_mqa_logits_metadata_impl(const uint32_t num_requests,
+                                                         const uint32_t num_q_tokens_total,
+                                                         const uint32_t* context_lens,
+                                                         const uint32_t* indices,
+                                                         uint32_t* schedule_meta) {
     // PAGE_KV is unused for metadata; pass SPLIT_KV as a placeholder
     using Info = RequestInfo<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_Q, SPLIT_KV, SPLIT_KV>;
 
@@ -137,10 +138,10 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_requests,
 
     const uint32_t num_total_work = num_logical_requests > 0 ? prefix_work[num_logical_requests - 1] : 0u;
 
-    // Each thread emits one SM start; remainder is assigned to earlier SMs
-    const uint32_t q = num_total_work / kNumSMs, rem = num_total_work % kNumSMs;
-    for (uint32_t sm_idx = thread_idx; sm_idx <= kNumSMs; sm_idx += num_threads) {
-        const uint32_t w = sm_idx * q + (sm_idx < rem ? sm_idx : rem);
+    // Each thread emits one schedule-unit start; remainder is assigned to earlier units.
+    const uint32_t q = num_total_work / kNumScheduleUnits, rem = num_total_work % kNumScheduleUnits;
+    for (uint32_t schedule_unit_idx = thread_idx; schedule_unit_idx <= kNumScheduleUnits; schedule_unit_idx += num_threads) {
+        const uint32_t w = schedule_unit_idx * q + (schedule_unit_idx < rem ? schedule_unit_idx : rem);
         // First request whose prefix_work owns work unit `w`
         uint32_t lo = 0, hi = num_logical_requests;
         while (lo < hi) {
@@ -162,9 +163,40 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_requests,
             q_token_idx = num_q_tokens_total;
             kv_split_idx = 0;
         }
-        schedule_meta[sm_idx * 2] = q_token_idx;
-        schedule_meta[sm_idx * 2 + 1] = kv_split_idx;
+        schedule_meta[schedule_unit_idx * 2] = q_token_idx;
+        schedule_meta[schedule_unit_idx * 2 + 1] = kv_split_idx;
     }
+}
+
+// Metadata kernel balances work across SMs via a prefix sum over request work
+template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
+          uint32_t BLOCK_Q, uint32_t SPLIT_KV, uint32_t kNumSMs>
+CUTLASS_GLOBAL __launch_bounds__(256, 1)
+void sm100_paged_mqa_logits_metadata(const uint32_t num_requests,
+                                     const uint32_t num_q_tokens_total,
+                                     const uint32_t* context_lens,
+                                     const uint32_t* indices,
+                                     uint32_t* schedule_meta) {
+    sm100_paged_mqa_logits_metadata_impl<kNextN, kIsContextLens2D, kIsVarlen,
+                                         BLOCK_Q, SPLIT_KV, kNumSMs>(
+        num_requests, num_q_tokens_total, context_lens, indices, schedule_meta);
+}
+
+// Clustered metadata kernel balances work across CTA clusters instead of individual SMs.
+template <uint32_t kNextN, bool kIsContextLens2D, bool kIsVarlen,
+          uint32_t BLOCK_Q, uint32_t SPLIT_KV, uint32_t kNumSMs, uint32_t kClusterDim>
+CUTLASS_GLOBAL __launch_bounds__(256, 1)
+void sm100_paged_mqa_logits_clustered_metadata(const uint32_t num_requests,
+                                               const uint32_t num_q_tokens_total,
+                                               const uint32_t* context_lens,
+                                               const uint32_t* indices,
+                                               uint32_t* schedule_meta) {
+    static_assert(kClusterDim > 1, "Clustered metadata requires cluster_dim > 1");
+    static_assert(kNumSMs % kClusterDim == 0, "Number of SMs must be divisible by cluster_dim");
+    constexpr uint32_t kNumClusters = kNumSMs / kClusterDim;
+    sm100_paged_mqa_logits_metadata_impl<kNextN, kIsContextLens2D, kIsVarlen,
+                                         BLOCK_Q, SPLIT_KV, kNumClusters>(
+        num_requests, num_q_tokens_total, context_lens, indices, schedule_meta);
 }
 
 // Device scheduler walks this SM's schedule range and implements SchedulerConcept

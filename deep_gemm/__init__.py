@@ -62,6 +62,7 @@ try:
         # Attention kernels
         fp8_fp4_mqa_logits,
         get_paged_mqa_logits_metadata,
+        get_paged_mqa_clustered_split128_metadata,
         fp8_fp4_paged_mqa_logits,
         # Attention kernels (legacy)
         fp8_mqa_logits,
@@ -73,6 +74,7 @@ try:
     )
 
     from .attention_survivor import (
+        fp8_paged_mqa_clustered_split128_page_survivor,
         fp8_paged_mqa_page_survivor,
         fp8_paged_mqa_survivor,
         merge_chunk_survivors_exact,

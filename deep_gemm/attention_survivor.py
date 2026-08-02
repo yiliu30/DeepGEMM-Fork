@@ -5,9 +5,11 @@ from typing import Optional, Tuple
 import torch
 
 from ._C import (
+    fp8_paged_mqa_clustered_split128_page_survivor as _fp8_paged_mqa_clustered_split128_page_survivor,
     fp8_fp4_paged_mqa_logits as _fp8_fp4_paged_mqa_logits,
     fp8_paged_mqa_page_survivor as _fp8_paged_mqa_page_survivor,
     get_num_sms as _get_num_sms,
+    get_paged_mqa_clustered_split128_metadata as _get_paged_mqa_clustered_split128_metadata,
     get_paged_mqa_logits_metadata as _get_paged_mqa_logits_metadata,
 )
 
@@ -361,15 +363,126 @@ def fp8_paged_mqa_page_survivor(
             f"context max={int(context_lens.max().item())}."
         )
 
+    num_sms = _get_num_sms()
+    can_use_clustered = (num_sms % 2 == 0)
+
+    if can_use_clustered:
+        clustered_rows = num_sms // 2 + 1
+        if schedule_meta is None or schedule_meta.size(0) != clustered_rows:
+            schedule_meta = _get_paged_mqa_clustered_split128_metadata(
+                context_lens,
+                block_kv,
+                num_sms,
+                indices=indices,
+            )
+        return _fp8_paged_mqa_clustered_split128_page_survivor(
+            q=(q_fp, None),
+            kv_cache=kv_cache,
+            weights=weights,
+            context_lens=context_lens,
+            block_table=block_table,
+            schedule_meta=schedule_meta,
+            max_context_len=max_context,
+            indices=indices,
+        )
+
     if schedule_meta is None:
         schedule_meta = _get_paged_mqa_logits_metadata(
+            context_lens,
+            block_kv,
+            num_sms,
+            indices=indices,
+        )
+
+    return _fp8_paged_mqa_page_survivor(
+        q=(q_fp, None),
+        kv_cache=kv_cache,
+        weights=weights,
+        context_lens=context_lens,
+        block_table=block_table,
+        schedule_meta=schedule_meta,
+        max_context_len=max_context,
+        indices=indices,
+    )
+
+
+def fp8_paged_mqa_clustered_split128_page_survivor(
+    q: torch.Tensor | Tuple[torch.Tensor, Optional[torch.Tensor]],
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_meta: Optional[torch.Tensor] = None,
+    max_context_len: Optional[int] = None,
+    indices: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Experimental clustered split128 page-survivor path.
+
+    This is a stage-2 scaffold: cluster-scoped schedule, `cluster_dim=2`, and
+    rank-local page ownership. It is expected to preserve exact page survivors,
+    not to be a performance win yet.
+    """
+
+    q_fp = _normalize_fp8_q(q)
+    if q_fp.dim() != 4:
+        raise ValueError(f"Expected paged Q with 4 dims, got {q_fp.dim()}.")
+    if q_fp.dtype != torch.float8_e4m3fn:
+        raise NotImplementedError(
+            "fp8_paged_mqa_clustered_split128_page_survivor currently supports FP8 Q only."
+        )
+    if context_lens.dim() != 2:
+        raise ValueError(
+            "fp8_paged_mqa_clustered_split128_page_survivor currently requires 2D context_lens."
+        )
+    batch_size, next_n = q_fp.shape[:2]
+    if context_lens.shape != (batch_size, next_n):
+        raise ValueError(
+            "context_lens must match Q batch/next_n dimensions: "
+            f"expected {(batch_size, next_n)}, got {tuple(context_lens.shape)}."
+        )
+    if block_table.dim() != 2 or block_table.size(0) != batch_size:
+        raise ValueError(
+            "block_table must have one row per Q batch entry: "
+            f"expected first dim {batch_size}, got {tuple(block_table.shape)}."
+        )
+    if indices is not None and (indices.dim() != 1 or indices.size(0) != batch_size):
+        raise ValueError(
+            "indices must be a 1D tensor with one entry per Q batch row: "
+            f"expected {(batch_size,)}, got {tuple(indices.shape)}."
+        )
+    if indices is not None:
+        raise NotImplementedError(
+            "fp8_paged_mqa_clustered_split128_page_survivor currently supports fixed-grid page mode only."
+        )
+
+    block_kv = kv_cache.size(1)
+    if block_kv != 64:
+        raise ValueError(
+            "fp8_paged_mqa_clustered_split128_page_survivor currently requires page_kv=64, "
+            f"got {block_kv}."
+        )
+
+    max_context = (
+        int(max_context_len)
+        if max_context_len is not None
+        else int(context_lens.max().item())
+    )
+    if max_context < int(context_lens.max().item()):
+        raise ValueError(
+            "max_context_len must cover the largest row context length: "
+            f"got max_context_len={max_context}, "
+            f"context max={int(context_lens.max().item())}."
+        )
+
+    if schedule_meta is None:
+        schedule_meta = _get_paged_mqa_clustered_split128_metadata(
             context_lens,
             block_kv,
             _get_num_sms(),
             indices=indices,
         )
 
-    return _fp8_paged_mqa_page_survivor(
+    return _fp8_paged_mqa_clustered_split128_page_survivor(
         q=(q_fp, None),
         kv_cache=kv_cache,
         weights=weights,

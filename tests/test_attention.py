@@ -747,6 +747,261 @@ def test_paged_mqa_survivor_prototype():
     print()
 
 
+def _reference_clustered_split128_metadata(context_lens: torch.Tensor, num_sms: int) -> torch.Tensor:
+    cluster_dim = 2
+    split_kv = 128
+    assert context_lens.dim() == 2
+    assert num_sms % cluster_dim == 0
+
+    batch_size, next_n = context_lens.shape
+    request_work = []
+    for request_id in range(batch_size):
+        context_len = int(context_lens[request_id, next_n - 1].item())
+        request_work.append(ceil_div(context_len, split_kv) * next_n)
+
+    prefix_work = []
+    running = 0
+    for work in request_work:
+        running += work
+        prefix_work.append(running)
+    total_work_units = prefix_work[-1] if prefix_work else 0
+
+    num_clusters = num_sms // cluster_dim
+    schedule_meta = torch.empty((num_clusters + 1, 2), device=context_lens.device, dtype=torch.int)
+    q = total_work_units // num_clusters if num_clusters > 0 else 0
+    rem = total_work_units % num_clusters if num_clusters > 0 else 0
+
+    for cluster_idx in range(num_clusters + 1):
+        w = cluster_idx * q + min(cluster_idx, rem)
+        lo, hi = 0, batch_size
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if prefix_work[mid] <= w:
+                lo = mid + 1
+            else:
+                hi = mid
+        request_idx = lo
+        if request_idx < batch_size:
+            work_before = prefix_work[request_idx - 1] if request_idx > 0 else 0
+            w_in_request = w - work_before
+            schedule_meta[cluster_idx, 0] = request_idx * next_n
+            schedule_meta[cluster_idx, 1] = w_in_request // next_n
+        else:
+            schedule_meta[cluster_idx, 0] = batch_size * next_n
+            schedule_meta[cluster_idx, 1] = 0
+    return schedule_meta
+
+
+def test_paged_mqa_clustered_split128_metadata():
+    print('Testing paged MQA clustered split128 metadata:')
+
+    if get_arch_major() != 10:
+        print(' > Skip: clustered split128 metadata is SM100-only')
+        return
+
+    num_sms = deep_gemm.get_num_sms()
+    if num_sms % 2 != 0:
+        print(f' > Skip: expected even num_sms for cluster_dim=2, got {num_sms}')
+        return
+
+    for batch_size, next_n, max_context_len in [
+        (4, 8, 8192),
+        (1, 8192, 8192),
+    ]:
+        context_lens = torch.randint(
+            1,
+            max_context_len + 1,
+            (batch_size, next_n),
+            device='cuda',
+            dtype=torch.int,
+        )
+        context_lens[:, -1] = max_context_len
+        clustered_schedule = deep_gemm.get_paged_mqa_clustered_split128_metadata(
+            context_lens,
+            64,
+            num_sms,
+        )
+        ref_schedule = _reference_clustered_split128_metadata(context_lens, num_sms)
+
+        assert clustered_schedule.shape == ref_schedule.shape
+        assert torch.equal(clustered_schedule.cpu(), ref_schedule.cpu())
+
+        print(f' > {batch_size=}, {next_n=}: metadata shape={tuple(clustered_schedule.shape)}')
+        assert clustered_schedule.size(0) == num_sms // 2 + 1
+
+    print()
+
+
+def test_paged_mqa_clustered_split128_page_survivor():
+    print('Testing paged MQA clustered split128 page survivor:')
+
+    def kv_cache_cast_to_fp8(x: torch.Tensor) -> torch.Tensor:
+        num_blocks, block_size, num_heads, head_dim = x.shape
+        assert num_heads == 1
+        x_amax = x.abs().float().amax(dim=3, keepdim=True).clamp(1e-4)
+        sf = x_amax / 448.0
+        x_scaled = (x * (1.0 / sf)).to(torch.float8_e4m3fn)
+
+        x_fp8 = torch.empty(
+            (num_blocks, block_size * (head_dim + 4)),
+            device=x.device,
+            dtype=torch.uint8,
+        )
+        x_fp8[:, :block_size * head_dim] = x_scaled.view(
+            num_blocks, block_size * head_dim
+        ).view(torch.uint8)
+        x_fp8[:, block_size * head_dim:] = sf.view(
+            num_blocks, block_size
+        ).view(torch.uint8)
+        return x_fp8.view(num_blocks, block_size, num_heads, head_dim + 4)
+
+    if get_arch_major() != 10:
+        print(' > Skip: clustered split128 page survivor is SM100-only')
+        return
+
+    batch_size, next_n = 2, 16
+    num_heads, head_dim = 8, 128
+    block_kv = 64
+    topk = 64
+    max_context_len = 4096
+
+    def recall_and_mass(
+        picked_indices: torch.Tensor,
+        ref_indices: torch.Tensor,
+        ref_scores: torch.Tensor,
+    ) -> tuple[float, float]:
+        hits = (
+            picked_indices.unsqueeze(-1) == ref_indices.unsqueeze(-2)
+        ).any(dim=-1)
+        recall = hits.float().mean().item()
+        gathered_mass = torch.where(
+            hits,
+            ref_scores,
+            torch.zeros_like(ref_scores),
+        ).sum(dim=-1)
+        total_mass = torch.where(
+            torch.isfinite(ref_scores),
+            ref_scores,
+            torch.zeros_like(ref_scores),
+        ).sum(dim=-1).clamp_min(1e-6)
+        mass_recall = (gathered_mass / total_mass).mean().item()
+        return recall, mass_recall
+
+    q = torch.randn((batch_size, next_n, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
+    weights = torch.randn((batch_size * next_n, num_heads), device='cuda', dtype=torch.float32)
+    context_lens = torch.randint(
+        block_kv,
+        max_context_len + 1,
+        (batch_size, next_n),
+        device='cuda',
+        dtype=torch.int,
+    )
+    context_lens[:, -1] = max_context_len
+
+    num_blocks_per_query = ceil_div(context_lens[:, -1], block_kv)
+    num_total_blocks = num_blocks_per_query.sum().item()
+    kv_cache = torch.randn(
+        (num_total_blocks, block_kv, 1, head_dim),
+        device='cuda',
+        dtype=torch.bfloat16,
+    )
+    block_table = torch.zeros(
+        (batch_size, num_blocks_per_query.max().item()),
+        device='cuda',
+        dtype=torch.int,
+    )
+    block_idx_pool = torch.randperm(num_total_blocks, device='cuda', dtype=torch.int)
+    offset = 0
+    for i, num_blocks in enumerate(num_blocks_per_query.tolist()):
+        block_table[i, :num_blocks] = block_idx_pool[offset: offset + num_blocks]
+        offset += num_blocks
+
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    kv_fp8 = kv_cache_cast_to_fp8(kv_cache)
+    baseline_schedule = deep_gemm.get_paged_mqa_logits_metadata(
+        context_lens,
+        block_kv,
+        deep_gemm.get_num_sms(),
+    )
+    clustered_schedule = deep_gemm.get_paged_mqa_clustered_split128_metadata(
+        context_lens,
+        block_kv,
+        deep_gemm.get_num_sms(),
+    )
+    baseline_logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+        q=(q_fp8, None),
+        kv_cache=kv_fp8,
+        weights=weights,
+        context_lens=context_lens,
+        block_table=block_table,
+        schedule_meta=baseline_schedule,
+        max_context_len=max_context_len,
+        clean_logits=False,
+        logits_dtype=torch.float32,
+        indices=None,
+    )
+    baseline_valid = (
+        torch.arange(max_context_len, device='cuda').unsqueeze(0)
+        < context_lens.view(-1, 1)
+    )
+    baseline_logits = baseline_logits.masked_fill(~baseline_valid, float('-inf'))
+
+    fused_scores, fused_indices = deep_gemm.fp8_paged_mqa_clustered_split128_page_survivor(
+        q=q_fp8,
+        kv_cache=kv_fp8,
+        weights=weights,
+        context_lens=context_lens,
+        block_table=block_table,
+        schedule_meta=clustered_schedule,
+        max_context_len=max_context_len,
+        indices=None,
+    )
+    ref_page_scores, ref_page_indices = deep_gemm.reference_page_survivors_from_logits(
+        baseline_logits,
+        context_lens,
+    )
+    merged_scores, merged_indices = deep_gemm.merge_chunk_survivors_exact(
+        fused_scores,
+        fused_indices,
+        topk=topk,
+    )
+
+    ref_scores, ref_indices = torch.topk(
+        baseline_logits,
+        k=topk,
+        dim=-1,
+        largest=True,
+        sorted=True,
+    )
+    ref_indices = ref_indices.to(torch.int32)
+    invalid = ref_scores == float('-inf')
+    ref_indices = ref_indices.masked_fill(invalid, -1)
+    recall, mass_recall = recall_and_mass(merged_indices, ref_indices, ref_scores)
+
+    assert fused_scores.shape == ref_page_scores.shape
+    assert fused_indices.shape == ref_page_indices.shape
+    assert calc_diff(fused_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+                     ref_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0)) < 1e-6
+    flat_fused_indices = fused_indices.reshape(fused_indices.size(0), -1)
+    gathered_page_scores = torch.where(
+        flat_fused_indices >= 0,
+        baseline_logits.gather(1, flat_fused_indices.clamp_min(0).to(torch.int64)),
+        torch.full_like(flat_fused_indices, float('-inf'), dtype=fused_scores.dtype),
+    ).reshape_as(fused_scores)
+    assert calc_diff(
+        gathered_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+        ref_page_scores.masked_fill(~torch.isfinite(ref_page_scores), 0),
+    ) < 1e-6
+    assert (
+        (merged_indices[merged_indices >= 0] < max_context_len).all().item()
+    ), 'Merged clustered page survivor index out of range'
+    print(
+        f' > clustered split128 recall@{topk}={recall:.4f}, mass={mass_recall:.4f}, '
+        f'page_slots={fused_scores.size(-1):3}'
+    )
+    print()
+
+
 def test_paged_mqa_page_survivor():
 
     def kv_cache_cast_to_fp8(x: torch.Tensor) -> torch.Tensor:
@@ -985,7 +1240,7 @@ def test_paged_mqa_page_survivor():
             f" > VAR={int(is_varlen):1d}, PAGE_KV={block_kv:2}, "
             f"BSZ={raw_batch_size:3}, NextN={raw_next_n:2}, "
             f"H={num_heads:2}, D={head_dim:3}, L={avg_kv:5}, "
-            f"slots={fused_scores.size(-1):3}, "
+            f"page_slots={fused_scores.size(-1):3}, "
             f"recall@{topk}={recall:.4f}, mass={mass_recall:.4f}"
         )
 
